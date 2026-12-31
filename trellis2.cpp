@@ -3338,8 +3338,20 @@ bool trellis2_shape_enc_encode(trellis2_shape_enc_model * m,
             ggml_tensor * h2  = conv(hn2, down + ".conv2", idx_c, mask_c);     // [C_out, Lc]
             // skip: mean over the (C_in*8 / C_out) group of xc
             const int gsz = (C_in * 8) / C_out;
-            ggml_tensor * skip = ggml_reshape_3d(ctx, xc, gsz, C_out, Lc);
-            skip = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_mean(ctx, skip)), C_out, Lc);
+            // ggml's CUDA/HIP MEAN launches one block (32 threads at this width) per row, and
+            // HIP rejects launches of 2^32 or more work-items per dimension. Large grids get
+            // there (C_out = 128: Lc >= 2^20), so reduce at most 2^26 rows per MEAN node.
+            const int64_t n_rows = (int64_t) C_out * Lc;
+            const int64_t max_rows = (int64_t) 1 << 26;
+            ggml_tensor * grp = ggml_reshape_2d(ctx, xc, gsz, n_rows);
+            ggml_tensor * skip = nullptr;
+            for (int64_t r = 0; r < n_rows; r += max_rows) {
+                const int64_t n = std::min(max_rows, n_rows - r);
+                ggml_tensor * part = ggml_view_2d(ctx, grp, gsz, n, grp->nb[1], r * grp->nb[1]);
+                part = ggml_reshape_1d(ctx, ggml_mean(ctx, part), n);
+                skip = skip ? ggml_concat(ctx, skip, part, 0) : part;
+            }
+            skip = ggml_reshape_2d(ctx, skip, C_out, Lc);
             out_h = ggml_add(ctx, h2, skip);                                   // [C_out, Lc]
         } else {
             ggml_tensor * hn = ggml_norm(ctx, h, 1e-5f);                       // F.layer_norm affine-free
